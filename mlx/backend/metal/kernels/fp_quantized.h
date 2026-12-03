@@ -9,6 +9,7 @@
 constant bool align_M [[function_constant(200)]];
 constant bool align_N [[function_constant(201)]];
 constant bool align_K [[function_constant(202)]];
+constant bool skip_rows [[function_constant(203)]];
 
 using namespace metal;
 
@@ -2153,8 +2154,13 @@ template <
 
   // Tile partially aligned check rows
   else if (align_N || tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, transpose>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    if (skip_rows) {
+      gemm_loop_unaligned_rows<false, true, transpose>(
+          Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    } else {
+      gemm_loop_unaligned<false, true, transpose>(
+          Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    }
     if (!align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
@@ -2175,8 +2181,13 @@ template <
 
   // Nothing aligned so check both rows and cols
   else {
-    gemm_loop_unaligned<false, false, transpose>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    if (skip_rows) {
+      gemm_loop_unaligned_rows<false, false, transpose>(
+          Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    } else {
+      gemm_loop_unaligned<false, false, transpose>(
+          Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    }
     if (!align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);

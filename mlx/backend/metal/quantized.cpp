@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <cstdio>
+#include <cstdlib>
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -1733,6 +1735,15 @@ void gather_qmm_rhs(
   int E = w.size() / w.shape(-1) / w.shape(-2);
   int bm = 16, bn = 32, bk = 32;
   int wm = 1, wn = 2;
+  // The tile is 32 rows and its empty 8-row blocks are not
+  // multiplied (an expert's last tile holds a few rows, and the rows of
+  // sorted experts are mostly such tiles). Same sums per element, so the same
+  // bits as the 16-row tile; MLX_GATHER_QMM_STOCK_TILE restores that tile.
+  bool skip_rows = false;
+  if (transpose && std::getenv("MLX_GATHER_QMM_STOCK_TILE") == nullptr) {
+    bm = 32;
+    skip_rows = true;
+  }
 
   const bool align_N = (N % bn) == 0;
   const bool align_K = (K % bk) == 0;
@@ -1764,6 +1775,7 @@ void gather_qmm_rhs(
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
       {&align_K, MTL::DataType::DataTypeBool, 202},
+      {&skip_rows, MTL::DataType::DataTypeBool, 203},
   };
 
   // And the kernel hash that includes the function constants
@@ -1775,7 +1787,9 @@ void gather_qmm_rhs(
       "_align_N_",
       align_N ? 't' : 'n',
       "_align_K_",
-      align_K ? 't' : 'n');
+      align_K ? 't' : 'n',
+      "_skip_rows_",
+      skip_rows ? 't' : 'n');
 
   array offsets = gather_mm_offsets(indices, E, M, d, s);
 

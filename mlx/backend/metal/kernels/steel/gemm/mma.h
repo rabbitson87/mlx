@@ -488,12 +488,14 @@ struct BlockMMA {
 
   short As_offset;
   short Bs_offset;
+  short row_group;
 
   /* Constructor */
   METAL_FUNC BlockMMA(
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
       ushort simd_lane_id [[thread_index_in_simdgroup]]) thread {
     // Determine thread position in simdgroup matrix
+    row_group = simd_group_id / WN;
     short tm = kFragSize * (simd_group_id / WN);
     short tn = kFragSize * (simd_group_id % WN);
 
@@ -533,6 +535,78 @@ struct BlockMMA {
       // Progress to next simdgroup tile
       As += tile_stride_a;
       Bs += tile_stride_b;
+    }
+  }
+
+  /* The multiply accumulate over the first ACTIVE row blocks of this
+   * simdgroup's tile only: the same code as `mma` with ACTIVE in place of TM,
+   * so it unrolls as `mma` does. */
+  template <short ACTIVE>
+  METAL_FUNC void mma_active(const threadgroup T* As, const threadgroup T* Bs)
+      thread {
+    As += As_offset;
+    Bs += Bs_offset;
+
+    STEEL_PRAGMA_UNROLL
+    for (short kk = 0; kk < BK; kk += kFragSize) {
+      simdgroup_barrier(mem_flags::mem_none);
+
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < ACTIVE; ++i) {
+        decltype(Atile)::MMAFrag_t::load(
+            Atile.frag_at(i, 0),
+            &(As[(i * kFragSize) * WM * A_str_m]),
+            Int<A_str_m>{},
+            Int<A_str_k>{});
+      }
+
+      simdgroup_barrier(mem_flags::mem_none);
+
+      Btile.template load<T, 1, WN, B_str_k, B_str_n>(Bs);
+
+      simdgroup_barrier(mem_flags::mem_none);
+
+      STEEL_PRAGMA_UNROLL
+      for (short m = 0; m < ACTIVE; ++m) {
+        STEEL_PRAGMA_UNROLL
+        for (short n = 0; n < TN; ++n) {
+          short n_serp = (m % 2) ? (TN - 1 - n) : n;
+          decltype(Ctile)::MMAFrag_t::mma(
+              Ctile.frag_at(m, n_serp),
+              Atile.frag_at(m, 0),
+              Btile.frag_at(0, n_serp),
+              Ctile.frag_at(m, n_serp));
+        }
+      }
+
+      As += tile_stride_a;
+      Bs += tile_stride_b;
+    }
+  }
+
+  /* `mma` over a tile whose last rows are empty: `nb` is the number of
+   * non-empty 8-row blocks of the whole tile, and only the row blocks of this
+   * simdgroup that hold one are multiplied. */
+  METAL_FUNC void mma_rows(
+      const threadgroup T* As,
+      const threadgroup T* Bs,
+      const short nb) thread {
+    const short active = nb > row_group ? (nb - row_group + WM - 1) / WM : 0;
+    switch (active) {
+      case 0:
+        break;
+      case 1:
+        mma_active<(1 < TM ? 1 : TM)>(As, Bs);
+        break;
+      case 2:
+        mma_active<(2 < TM ? 2 : TM)>(As, Bs);
+        break;
+      case 3:
+        mma_active<(3 < TM ? 3 : TM)>(As, Bs);
+        break;
+      default:
+        mma_active<TM>(As, Bs);
+        break;
     }
   }
 
