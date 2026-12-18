@@ -1,4 +1,4 @@
-// Copyright © 2023-2024 Apple Inc.
+// Copyright © 2023-2026 Apple Inc.
 #include <cassert>
 #include <numeric>
 
@@ -352,7 +352,7 @@ array layer_norm(
     auto xc = subtract(x, mu, s);
     auto v = mean(square(xc, s), /* axis= */ -1, /* keepdims= */ true, s);
 
-    x = multiply(xc, rsqrt(add(v, array(eps, float32), s), s));
+    x = multiply(xc, rsqrt(add(v, array(eps, float32), s), s), s);
     x = astype(x, out_type, s);
 
     // If the LN is affine then transform x according to the weight and bias
@@ -943,28 +943,28 @@ static array scaled_dot_product_attention_impl(
   bool is_training = detail::in_grad_tracing();
   bool has_fast_vjp = !ScaledDotProductAttentionVJP::use_fallback(q, stream);
   bool output_logsumexp = is_training && has_fast_vjp;
-  bool needs_fallback = ScaledDotProductAttention::use_fallback(
-      q,
-      k,
-      v,
-      has_mask,
-      has_arr_mask,
-      do_causal,
-      is_training,
-      output_logsumexp,
-      force_fused,
-      window_size,
-      stream);
-
-  if (!needs_fallback) {
+  if (!ScaledDotProductAttention::use_fallback(
+          q,
+          k,
+          v,
+          has_mask,
+          has_arr_mask,
+          do_causal,
+          has_sinks,
+          is_training,
+          output_logsumexp,
+          force_fused,
+          window_size,
+          stream)) {
     if (has_bool_mask && !ScaledDotProductAttention::supports_bool_mask()) {
       // Convert bool mask to additive mask.
       float inf = std::numeric_limits<float>::infinity();
       array& mask = inputs[3];
       mask = where(
           mask,
-          full_like(mask, 0, final_type, s),
-          full_like(mask, -inf, final_type, s));
+          full_like(mask, 0, final_type, stream),
+          full_like(mask, -inf, final_type, stream),
+          stream);
     }
     Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
     auto primitive = std::make_shared<ScaledDotProductAttention>(
@@ -1044,10 +1044,13 @@ std::vector<array> ScaledDotProductAttention::vjp(
     const std::vector<array>& outputs) {
   assert(primals.size() >= 3);
   assert(cotangents.size() == outputs.size());
-
   auto s = stream();
   if (ScaledDotProductAttentionVJP::use_fallback(primals[0], s)) {
     assert(outputs.size() == 1);
+    return Custom::vjp(primals, cotangents, argnums, outputs);
+  }
+
+  if (outputs.size() != 2) {
     return Custom::vjp(primals, cotangents, argnums, outputs);
   }
 
@@ -1225,6 +1228,54 @@ std::vector<array> gated_delta_update(
 
   auto result = fallback({q, k, v, g, beta, h0, mask});
   return result;
+}
+std::vector<array> GatedDeltaUpdate::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
+    const std::vector<int>& argnums,
+    const std::vector<array>& outputs) {
+  const int Hk = primals[0].shape(2);
+  const int Dk = primals[0].shape(3);
+  const int Hv = primals[2].shape(2);
+  const int Dv = primals[2].shape(3);
+
+  if (GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream())) {
+    return Custom::vjp(primals, cotangents, argnums, outputs);
+  }
+
+  if (primals.size() != 6) {
+    throw std::runtime_error(
+        "[GatedDeltaUpdate::vjp] expected 6 primals (q,k,v,g,beta,h0), got " +
+        std::to_string(primals.size()));
+  }
+  if (cotangents.size() != 2) {
+    throw std::runtime_error(
+        "[GatedDeltaUpdate::vjp] expected 2 cotangents (out, state), got " +
+        std::to_string(cotangents.size()));
+  }
+
+  std::vector<array> inputs = primals; // q,k,v,g,beta,h0  (indices 0..5)
+  inputs.push_back(cotangents[0]); // cot_o -> index 6
+  inputs.push_back(cotangents[1]); // cot_h -> index 7
+
+  std::vector<Shape> shapes;
+  std::vector<Dtype> dtypes;
+  for (int i = 0; i < 6; ++i) {
+    shapes.push_back(primals[i].shape());
+    dtypes.push_back(i == 5 ? float32 : primals[i].dtype()); // dh is float32
+  }
+
+  auto vjps = array::make_arrays(
+      std::move(shapes),
+      std::move(dtypes),
+      std::make_shared<GatedDeltaUpdateVJP>(stream(), fallback_),
+      std::move(inputs));
+
+  std::vector<array> returned_vjps;
+  for (int arg : argnums) {
+    returned_vjps.push_back(std::move(vjps[arg]));
+  }
+  return returned_vjps;
 }
 
 bool Quantize::is_equivalent(const Primitive& other) const {
