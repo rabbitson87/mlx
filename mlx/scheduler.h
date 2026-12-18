@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <queue>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -181,60 +182,32 @@ class MLX_API Scheduler {
   void check_error(Stream s);
 
   void notify_new_task(const Stream& stream) {
-    auto t0 = std::chrono::steady_clock::now();
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      auto t1 = std::chrono::steady_clock::now();
-      g_sched_lock_wait_ns.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
-              .count(),
-          std::memory_order_relaxed);
-      g_sched_new_task_count.fetch_add(1, std::memory_order_relaxed);
-      n_active_tasks_++;
-      record_max_active(n_active_tasks_);
-    }
-    completion_cv.notify_all();
+    // lumen-rs: the counters below are read through the metal.h getters (and
+    // the C ABI on top of them). The active-task count is lock-free in
+    // upstream now, so there is no lock to wait on: `g_sched_lock_wait_ns`
+    // stays exported and stays 0.
+    g_sched_new_task_count.fetch_add(1, std::memory_order_relaxed);
+    record_max_active(n_active_tasks_.fetch_add(1) + 1);
   }
 
   void notify_task_completion(const Stream& stream) {
-    auto t0 = std::chrono::steady_clock::now();
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      auto t1 = std::chrono::steady_clock::now();
-      g_sched_lock_wait_ns.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
-              .count(),
-          std::memory_order_relaxed);
-      g_sched_completion_count.fetch_add(1, std::memory_order_relaxed);
-      n_active_tasks_--;
-    }
-    completion_cv.notify_all();
+    g_sched_completion_count.fetch_add(1, std::memory_order_relaxed);
+    n_active_tasks_.fetch_sub(1);
+    n_active_tasks_.notify_all();
   }
 
-  int n_active_tasks() const {
-    return n_active_tasks_;
-  }
-
-  void wait_for_one() {
-    std::unique_lock<std::mutex> lk(mtx);
-    int n_tasks_old = n_active_tasks();
-    if (n_tasks_old > 1) {
-      completion_cv.wait(lk, [this, n_tasks_old] {
-        return this->n_active_tasks() < n_tasks_old;
-      });
-    }
-  }
+  // Block the caller when too many tasks or too much memory is in flight.
+  // Commits the GPU streams in open_streams first so that tasks can finish.
+  void wait_for_capacity(const std::set<Stream>& open_streams);
 
  private:
   friend Stream mlx::core::new_stream(Device d);
 
   StreamThread& get_thread(Stream s);
 
-  int n_active_tasks_{0};
+  std::atomic<int> n_active_tasks_{0};
   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
   std::shared_mutex threads_mtx_;
-  std::condition_variable completion_cv;
-  std::mutex mtx;
 };
 
 MLX_API Scheduler& scheduler();
@@ -260,10 +233,6 @@ inline void check_error(Stream s) {
   scheduler().check_error(s);
 }
 
-inline int n_active_tasks() {
-  return scheduler().n_active_tasks();
-}
-
 inline void notify_new_task(const Stream& stream) {
   scheduler().notify_new_task(stream);
 }
@@ -272,8 +241,8 @@ inline void notify_task_completion(const Stream& stream) {
   scheduler().notify_task_completion(stream);
 }
 
-inline void wait_for_one() {
-  scheduler().wait_for_one();
+inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+  scheduler().wait_for_capacity(open_streams);
 }
 
 } // namespace mlx::core::scheduler

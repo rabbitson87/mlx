@@ -31,10 +31,10 @@ bool fast::ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
-    int /* window_size */,
     Stream s) {
   if (force_fused) {
     throw std::invalid_argument(
@@ -55,20 +55,20 @@ bool fast::ScaledDotProductAttention::supports_bool_mask() {
 }
 
 bool fast::GatedDeltaUpdate::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
-    const bool has_mask,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
+    bool has_mask,
     Stream s) {
   return true;
 }
 
 bool fast::GatedDeltaUpdateVJP::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
     Stream s) {
   return true;
 }
